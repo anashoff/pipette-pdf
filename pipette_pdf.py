@@ -2,7 +2,6 @@ import os
 import re
 import json
 import shutil
-import tempfile
 import datetime
 import decimal
 import tkinter as tk
@@ -44,7 +43,6 @@ def normalize_excel_value(val):
     if isinstance(val, decimal.Decimal):
         return float(val)
     if isinstance(val, datetime.datetime):
-        # Убираем tzinfo, если есть, так как COM не принимает timezone-aware datetime
         return val.replace(tzinfo=None)
     return val
 
@@ -293,21 +291,18 @@ class PipettePDFApp(tk.Tk):
         self.status_label.config(text=f"Формирование {pdf_name}...")
         self.update_idletasks()
 
-        # Временный файл создаём в папке шаблона или в out_dir (чтобы не срабатывал Protected View на Temp)
         tmp_xlsm = os.path.join(out_dir, f"~tmp_protocol_{os.getpid()}.xlsm")
 
         excel = None
         wb_com = None
         try:
             shutil.copy2(tpl_path, tmp_xlsm)
-            # Снимаем атрибут "только для чтения", если он был у шаблона
             os.chmod(tmp_xlsm, 0o666)
 
             excel = win32.DispatchEx("Excel.Application")
             excel.Visible = False
             excel.DisplayAlerts = False
             excel.ScreenUpdating = False
-            # Отключаем блокировку макросов при программном открытии (msoAutomationSecurityForceDisable = 3)
             try:
                 excel.AutomationSecurity = 3
             except Exception:
@@ -320,37 +315,68 @@ class PipettePDFApp(tk.Tk):
                 IgnoreReadOnlyRecommended=True
             )
 
-            if wb_com.Worksheets.Count < 2:
-                raise RuntimeError("В шаблоне Excel должно быть минимум 2 листа (Лист 1 — Протокол, Лист 2 — TestData).")
+            # Ищем лист с таблицей TestData среди всех листов книги (включая скрытые)
+            ws_data = None
+            header_row_idx = None
+            sheet_names = [wb_com.Worksheets(i).Name for i in range(1, wb_com.Worksheets.Count + 1)]
 
-            ws_data = wb_com.Worksheets(2)
-
-            # Ищем строку заголовков на Листе 2 (строка 1 или 2)
-            max_col = ws_data.UsedRange.Columns.Count + ws_data.UsedRange.Column - 1
-            max_col = max(max_col, 200)
-
-            header_row_idx = 1
-            for r_idx in (1, 2):
-                row_vals = [str(ws_data.Cells(r_idx, c).Value or "").strip() for c in range(1, max_col + 1)]
-                if "Test_No" in row_vals or "Test_Date" in row_vals:
-                    header_row_idx = r_idx
+            for i in range(1, wb_com.Worksheets.Count + 1):
+                ws_cand = wb_com.Worksheets(i)
+                # Проверяем первые 15 строк и первые 250 столбцов
+                vals_2d = ws_cand.Range(ws_cand.Cells(1, 1), ws_cand.Cells(15, 250)).Value
+                if not vals_2d:
+                    continue
+                for r_i, row_vals in enumerate(vals_2d, start=1):
+                    cleaned = {str(v).strip() for v in row_vals if v is not None}
+                    if "Test_No" in cleaned or "Test_Date" in cleaned or "Pipette_Serial_Number" in cleaned:
+                        ws_data = ws_cand
+                        header_row_idx = r_i
+                        break
+                if ws_data is not None:
                     break
+
+            if ws_data is None:
+                raise RuntimeError(
+                    f"Не удалось найти лист с заголовками Test_No / Test_Date в шаблоне.\n"
+                    f"Листы в книге: {', '.join(sheet_names)}"
+                )
+
+            # Считываем всю строку заголовков за 1 COM-вызов (быстро)
+            headers_row = ws_data.Range(
+                ws_data.Cells(header_row_idx, 1),
+                ws_data.Cells(header_row_idx, 250)
+            ).Value[0]
 
             mdb_lower = {k.lower(): normalize_excel_value(v) for k, v in row_data.items()}
 
-            # Записываем значения из MDB в строку 3 Листа 2 средствами самого Excel COM
-            for col_idx in range(1, max_col + 1):
-                col_header = ws_data.Cells(header_row_idx, col_idx).Value
-                if not col_header:
-                    continue
-                key = str(col_header).strip().lower()
-                if key in mdb_lower:
-                    ws_data.Cells(3, col_idx).Value = mdb_lower[key]
+            # Строка для вставки данных: по формулам шаблона это строка 3 (или сразу под заголовками, если они ниже 2-й)
+            target_row = 3 if header_row_idx <= 2 else (header_row_idx + 1)
+
+            row_values_to_write = []
+            matched_count = 0
+            for col_header in headers_row:
+                if col_header is not None and str(col_header).strip().lower() in mdb_lower:
+                    row_values_to_write.append(mdb_lower[str(col_header).strip().lower()])
+                    matched_count += 1
+                else:
+                    # Сохраняем текущее значение ячейки (на случай, если в строке 3 есть вспомогательные формулы)
+                    row_values_to_write.append(None)
+
+            if matched_count == 0:
+                raise RuntimeError(
+                    f"Найден лист '{ws_data.Name}' (строка заголовков {header_row_idx}), "
+                    f"но ни один столбец не совпал с полями MDB."
+                )
+
+            # Записываем значения в target_row, не затирая столбцы с формулами, которых нет в MDB
+            for col_idx, val in enumerate(row_values_to_write, start=1):
+                if headers_row[col_idx - 1] is not None and str(headers_row[col_idx - 1]).strip().lower() in mdb_lower:
+                    ws_data.Cells(target_row, col_idx).Value = val
 
             # Принудительно пересчитываем все формулы книги
             excel.CalculateFullRebuild()
 
-            # Экспортируем только Лист 1 в PDF (xlTypePDF = 0, xlQualityStandard = 0)
+            # Находим первый видимый лист с протоколом (обычно Лист 1)
             ws_protocol = wb_com.Worksheets(1)
             ws_protocol.ExportAsFixedFormat(
                 Type=0,
@@ -366,12 +392,12 @@ class PipettePDFApp(tk.Tk):
             excel.Quit()
             excel = None
 
-            self.status_label.config(text=f"Готово: {pdf_name}")
+            self.status_label.config(text=f"Готово ({matched_count} полей): {pdf_name}")
 
             if self.open_after_var.get() and os.path.exists(pdf_path):
                 os.startfile(pdf_path)
             else:
-                messagebox.showinfo("Успешно", f"Протокол сохранён:\n{pdf_path}")
+                messagebox.showinfo("Успешно", f"Протокол сохранён ({matched_count} полей):\n{pdf_path}")
 
         except Exception as e:
             self.status_label.config(text="Ошибка при генерации PDF")
