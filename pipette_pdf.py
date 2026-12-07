@@ -4,11 +4,11 @@ import json
 import shutil
 import tempfile
 import datetime
+import decimal
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
 import pyodbc
-import openpyxl
 import win32com.client as win32
 
 
@@ -37,6 +37,18 @@ def sanitize_filename(name: str) -> str:
     return re.sub(r'[\\/*?:"<>|]', "_", str(name)).strip()
 
 
+def normalize_excel_value(val):
+    """Приводит типы данных из pyodbc/Access к типам, корректно воспринимаемым Excel COM."""
+    if val is None:
+        return None
+    if isinstance(val, decimal.Decimal):
+        return float(val)
+    if isinstance(val, datetime.datetime):
+        # Убираем tzinfo, если есть, так как COM не принимает timezone-aware datetime
+        return val.replace(tzinfo=None)
+    return val
+
+
 def connect_mdb(mdb_path: str):
     drivers = [
         d for d in pyodbc.drivers()
@@ -45,9 +57,8 @@ def connect_mdb(mdb_path: str):
     if not drivers:
         raise RuntimeError(
             "В системе не найден ODBC-драйвер Microsoft Access (.mdb).\n"
-            "Установите Microsoft Access Database Engine Redistributable (x64 или x86 в соответствии с разрядностью программы)."
+            "Установите Microsoft Access Database Engine Redistributable."
         )
-    # Предпочитаем драйвер *.mdb, *.accdb
     driver = sorted(drivers, key=lambda x: "*.accdb" in x, reverse=True)[0]
     conn_str = f"DRIVER={{{driver}}};DBQ={mdb_path};"
     return pyodbc.connect(conn_str)
@@ -61,8 +72,8 @@ class PipettePDFApp(tk.Tk):
         self.minsize(850, 520)
 
         self.cfg = load_config()
-        self.all_rows = []      # Список словарей по всем строкам TestData
-        self.filtered_rows = [] # Отфильтрованный список для отображения
+        self.all_rows = []
+        self.filtered_rows = []
 
         self.mdb_var = tk.StringVar(value=self.cfg.get("mdb_path", ""))
         self.tpl_var = tk.StringVar(value=self.cfg.get("tpl_path", ""))
@@ -78,29 +89,26 @@ class PipettePDFApp(tk.Tk):
     def _build_ui(self):
         pad = {"padx": 8, "pady": 4}
 
-        # --- Блок выбора файлов ---
+        # --- 1. Файлы и папка сохранения ---
         top_frame = ttk.LabelFrame(self, text="1. Файлы и папка сохранения")
         top_frame.pack(fill="x", padx=10, pady=8)
 
-        # MDB
         ttk.Label(top_frame, text="База данных (.mdb):").grid(row=0, column=0, sticky="w", **pad)
         ttk.Entry(top_frame, textvariable=self.mdb_var).grid(row=0, column=1, sticky="ew", **pad)
         ttk.Button(top_frame, text="Выбрать...", command=self.browse_mdb).grid(row=0, column=2, **pad)
         ttk.Button(top_frame, text="Обновить данные", command=self.load_mdb_data).grid(row=0, column=3, **pad)
 
-        # Шаблон XLSM
         ttk.Label(top_frame, text="Шаблон Excel (.xlsm):").grid(row=1, column=0, sticky="w", **pad)
         ttk.Entry(top_frame, textvariable=self.tpl_var).grid(row=1, column=1, sticky="ew", **pad)
         ttk.Button(top_frame, text="Выбрать...", command=self.browse_tpl).grid(row=1, column=2, **pad)
 
-        # Папка PDF
         ttk.Label(top_frame, text="Папка для PDF:").grid(row=2, column=0, sticky="w", **pad)
         ttk.Entry(top_frame, textvariable=self.out_var).grid(row=2, column=1, sticky="ew", **pad)
         ttk.Button(top_frame, text="Выбрать...", command=self.browse_out).grid(row=2, column=2, **pad)
 
         top_frame.columnconfigure(1, weight=1)
 
-        # --- Блок поиска и таблицы ---
+        # --- 2. Поиск и таблица ---
         mid_frame = ttk.LabelFrame(self, text="2. Выберите один протокол из таблицы TestData")
         mid_frame.pack(fill="both", expand=True, padx=10, pady=4)
 
@@ -201,13 +209,8 @@ class PipettePDFApp(tk.Tk):
             conn = connect_mdb(mdb_path)
             cur = conn.cursor()
 
-            # Проверяем наличие таблицы TestData
             tables = [row.table_name for row in cur.tables(tableType="TABLE")]
-            target_table = None
-            for t in tables:
-                if t.lower() == "testdata":
-                    target_table = t
-                    break
+            target_table = next((t for t in tables if t.lower() == "testdata"), None)
             if not target_table:
                 raise RuntimeError(f"Таблица 'TestData' не найдена в базе. Доступные таблицы: {', '.join(tables)}")
 
@@ -216,12 +219,11 @@ class PipettePDFApp(tk.Tk):
             raw_rows = cur.fetchall()
             conn.close()
 
-            self.all_rows = []
-            for r in raw_rows:
-                row_dict = {col_names[i]: r[i] for i in range(len(col_names))}
-                self.all_rows.append(row_dict)
+            self.all_rows = [
+                {col_names[i]: r[i] for i in range(len(col_names))}
+                for r in raw_rows
+            ]
 
-            # Сортируем по ID или Test_Date в обратном порядке (свежие сверху)
             self.all_rows.sort(
                 key=lambda d: (str(d.get("ID") or ""), str(d.get("Test_Date") or "")),
                 reverse=True
@@ -273,12 +275,12 @@ class PipettePDFApp(tk.Tk):
             messagebox.showinfo("Выбор записи", "Выберите одну строку протокола в таблице.")
             return
 
-        tpl_path = self.tpl_var.get().strip()
+        tpl_path = os.path.abspath(self.tpl_var.get().strip())
         if not tpl_path or not os.path.exists(tpl_path):
             messagebox.showwarning("Шаблон не найден", "Укажите путь к файлу шаблона .xlsm")
             return
 
-        out_dir = self.out_var.get().strip() or os.path.dirname(tpl_path)
+        out_dir = os.path.abspath(self.out_var.get().strip() or os.path.dirname(tpl_path))
         os.makedirs(out_dir, exist_ok=True)
 
         row_data = self.filtered_rows[int(sel[0])]
@@ -291,56 +293,65 @@ class PipettePDFApp(tk.Tk):
         self.status_label.config(text=f"Формирование {pdf_name}...")
         self.update_idletasks()
 
-        tmp_dir = tempfile.mkdtemp(prefix="pipette_tpl_")
-        tmp_xlsm = os.path.join(tmp_dir, "work_protocol.xlsm")
+        # Временный файл создаём в папке шаблона или в out_dir (чтобы не срабатывал Protected View на Temp)
+        tmp_xlsm = os.path.join(out_dir, f"~tmp_protocol_{os.getpid()}.xlsm")
 
         excel = None
         wb_com = None
         try:
             shutil.copy2(tpl_path, tmp_xlsm)
+            # Снимаем атрибут "только для чтения", если он был у шаблона
+            os.chmod(tmp_xlsm, 0o666)
 
-            # 1. Записываем данные в строку 3 Листа 2 (TestData) через openpyxl (с сохранением VBA-макросов)
-            wb = openpyxl.load_workbook(tmp_xlsm, keep_vba=True)
-            if len(wb.worksheets) < 2:
-                raise RuntimeError("В шаблоне Excel должно быть минимум 2 листа (Лист 1 — Протокол, Лист 2 — TestData).")
-
-            ws_data = wb.worksheets[1]
-
-            # Сопоставляем заголовки колонок Листа 2 (строка 1 или 2) с полями из MDB
-            header_row_idx = 1
-            for r_idx in (1, 2):
-                vals = [str(c.value or "").strip() for c in ws_data[r_idx]]
-                if "Test_No" in vals or "Test_Date" in vals:
-                    header_row_idx = r_idx
-                    break
-
-            # Приводим ключи row_data к нижнему регистру для надежного совпадения
-            mdb_lower = {k.lower(): v for k, v in row_data.items()}
-
-            for col_idx in range(1, ws_data.max_column + 1):
-                col_header = ws_data.cell(row=header_row_idx, column=col_idx).value
-                if not col_header:
-                    continue
-                key = str(col_header).strip().lower()
-                if key in mdb_lower:
-                    val = mdb_lower[key]
-                    # Очищаем строку 3 и записываем новое значение
-                    ws_data.cell(row=3, column=col_idx).value = val
-
-            wb.save(tmp_xlsm)
-            wb.close()
-
-            # 2. Открываем в Excel через COM, пересчитываем формулы и экспортируем Лист 1 в PDF
             excel = win32.DispatchEx("Excel.Application")
             excel.Visible = False
             excel.DisplayAlerts = False
             excel.ScreenUpdating = False
+            # Отключаем блокировку макросов при программном открытии (msoAutomationSecurityForceDisable = 3)
+            try:
+                excel.AutomationSecurity = 3
+            except Exception:
+                pass
 
-            wb_com = excel.Workbooks.Open(os.path.abspath(tmp_xlsm))
+            wb_com = excel.Workbooks.Open(
+                Filename=tmp_xlsm,
+                UpdateLinks=0,
+                ReadOnly=False,
+                IgnoreReadOnlyRecommended=True
+            )
+
+            if wb_com.Worksheets.Count < 2:
+                raise RuntimeError("В шаблоне Excel должно быть минимум 2 листа (Лист 1 — Протокол, Лист 2 — TestData).")
+
+            ws_data = wb_com.Worksheets(2)
+
+            # Ищем строку заголовков на Листе 2 (строка 1 или 2)
+            max_col = ws_data.UsedRange.Columns.Count + ws_data.UsedRange.Column - 1
+            max_col = max(max_col, 200)
+
+            header_row_idx = 1
+            for r_idx in (1, 2):
+                row_vals = [str(ws_data.Cells(r_idx, c).Value or "").strip() for c in range(1, max_col + 1)]
+                if "Test_No" in row_vals or "Test_Date" in row_vals:
+                    header_row_idx = r_idx
+                    break
+
+            mdb_lower = {k.lower(): normalize_excel_value(v) for k, v in row_data.items()}
+
+            # Записываем значения из MDB в строку 3 Листа 2 средствами самого Excel COM
+            for col_idx in range(1, max_col + 1):
+                col_header = ws_data.Cells(header_row_idx, col_idx).Value
+                if not col_header:
+                    continue
+                key = str(col_header).strip().lower()
+                if key in mdb_lower:
+                    ws_data.Cells(3, col_idx).Value = mdb_lower[key]
+
+            # Принудительно пересчитываем все формулы книги
             excel.CalculateFullRebuild()
 
+            # Экспортируем только Лист 1 в PDF (xlTypePDF = 0, xlQualityStandard = 0)
             ws_protocol = wb_com.Worksheets(1)
-            # Экспорт только первого листа в PDF (xlTypePDF = 0)
             ws_protocol.ExportAsFixedFormat(
                 Type=0,
                 Filename=pdf_path,
@@ -373,7 +384,11 @@ class PipettePDFApp(tk.Tk):
                     excel.Quit()
             except Exception:
                 pass
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+            if os.path.exists(tmp_xlsm):
+                try:
+                    os.remove(tmp_xlsm)
+                except Exception:
+                    pass
             self.gen_btn.config(state="normal")
 
 
